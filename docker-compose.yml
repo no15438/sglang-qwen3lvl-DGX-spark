@@ -1,0 +1,45 @@
+version: '3.8'
+
+services:
+  sglang-server:
+    image: lmsysorg/sglang:latest
+    container_name: sglang-qwen3vl
+    runtime: nvidia
+    privileged: true
+    ipc: host
+    restart: unless-stopped
+
+    environment:
+      - TORCH_COMPILE_DISABLE=1
+      - TORCH_INDUCTOR_ENABLED=0
+      - SGLANG_DISABLE_FLASHINFER=1
+      - NVIDIA_VISIBLE_DEVICES=all
+
+    volumes:
+      # 模型文件
+      - /data/hf:/data/hf:ro
+      # 内核补丁
+      - ./elementwise.py:/usr/local/lib/python3.12/dist-packages/sgl_kernel/elementwise.py:ro
+      - ./rotary_embedding.py:/sgl-workspace/sglang/python/sglang/srt/layers/rotary_embedding.py:ro
+      - ./sampler.py:/sgl-workspace/sglang/python/sglang/srt/layers/sampler.py:ro
+
+    ports:
+      - "8002:8000"
+
+    command: >
+      python3 -m sglang.launch_server --model-path /data/hf/models--Qwen--Qwen3-VL-32B-Instruct/snapshots/0cfaf48183f594c314753d30a4c4974bc75f3ccb --port 8000 --host 0.0.0.0 --attention-backend torch_native --mm-attention-backend sdpa
+
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:8000/health" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [ gpu ]
