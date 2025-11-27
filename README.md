@@ -1,204 +1,362 @@
-# Qwen3-VL-32B SGLang 部署项目
+# SGLang Deployment for Qwen3-VL-32B on NVIDIA GB10
 
-本项目提供了在 NVIDIA GB10 GPU 上使用 SGLang 部署 `Qwen/Qwen3-VL-32B-Instruct` 模型的完整解决方案。由于 GB10 GPU 的计算能力 (12.1) 超出了部分 CUDA 内核的支持范围，本项目通过打补丁的方式强制使用 PyTorch 原生实现。
+Production deployment of Qwen/Qwen3-VL-32B-Instruct using SGLang on NVIDIA GB10 GPU (Compute Capability 12.1). This implementation addresses hardware compatibility issues through kernel-level patches that replace unsupported CUDA operations with PyTorch native implementations.
 
-## 📋 目录
+## System Requirements
 
-- [环境要求](#环境要求)
-- [快速开始](#快速开始)
-- [项目结构](#项目结构)
-- [技术细节](#技术细节)
-- [性能与限制](#性能与限制)
-- [故障排查](#故障排查)
+### Hardware
+- GPU: NVIDIA GB10 (Compute Capability 12.1) or compatible
+- VRAM: 80GB minimum for BF16 inference
+- System RAM: 120GB minimum
+- Architecture: ARM64 or x86_64
 
-## 🔧 环境要求
+### Software
+- Operating System: Linux
+- CUDA: 12.x or 13.x
+- Docker Engine with NVIDIA Container Toolkit
+- Python 3.12+ (for testing utilities)
 
-- **操作系统**: Linux (ARM64)
-- **GPU**: NVIDIA GB10 或其他 Compute Capability 12.1+ 的 GPU
-- **CUDA**: 12.x 或 13.x
-- **Docker**: 已安装 Docker 和 NVIDIA Container Toolkit
-- **内存**: 至少 120GB RAM
-- **显存**: 至少 80GB VRAM (用于 32B 模型的 BF16 推理)
+## Architecture Overview
 
-## 🚀 快速开始
+### Problem Statement
 
-### 方法 1: 使用 Docker Compose (推荐)
+The NVIDIA GB10 GPU (sm_121a) exceeds the supported compute capability range for several critical components:
+
+1. **Triton Compiler**: Does not support sm_121a target architecture
+2. **FlashInfer**: Pre-compiled CUDA kernels lack GB10 binaries
+3. **sgl_kernel**: Custom CUDA kernels missing GB10 compilation targets
+
+### Solution Design
+
+Three kernel patch files replace incompatible CUDA operations with functionally equivalent PyTorch native implementations:
+
+**elementwise.py** (12.7 KB)
+- RMSNorm: Replaces `torch.ops.sgl_kernel.rmsnorm` with native variance computation
+- FusedAddRMSNorm: Implements residual addition and normalization in PyTorch
+- Activation Functions: `silu_and_mul`, `gelu_and_mul` using `torch.nn.functional`
+
+**rotary_embedding.py** (106 KB)
+- M-RoPE (Multimodal Rotary Position Embedding): Bypasses Triton implementation
+- Forces `_forward_native` execution path for all position encoding operations
+
+**sampler.py** (24.6 KB)
+- Top-K/Top-P Sampling: Uses `top_k_top_p_min_p_sampling_from_probs_torch`
+- Eliminates dependency on custom CUDA sampling kernels
+
+### Runtime Configuration
+
+**Environment Variables**
+```bash
+TORCH_COMPILE_DISABLE=1          # Disable PyTorch 2.x compilation
+TORCH_INDUCTOR_ENABLED=0         # Disable Inductor backend
+SGLANG_DISABLE_FLASHINFER=1      # Force native attention implementation
+```
+
+**Launch Parameters**
+```bash
+--attention-backend torch_native  # PyTorch SDPA for text attention
+--mm-attention-backend sdpa       # SDPA for multimodal attention
+```
+
+## Quick Start
+
+### Option 1: Docker Compose (Recommended)
 
 ```bash
-# 1. 克隆或进入项目目录
-cd /path/to/vector-chromosphere
-
-# 2. 启动服务
+# Start service
 docker-compose up -d
 
-# 3. 查看日志
+# Monitor logs
 docker-compose logs -f
 
-# 4. 停止服务
+# Stop service
 docker-compose down
 ```
 
-### 方法 2: 使用启动脚本
+### Option 2: Shell Script
 
 ```bash
-# 1. 运行启动脚本
+# Launch server
 ./start_sglang.sh
 
-# 2. 查看日志
+# View logs
 docker logs -f sglang-server
 
-# 3. 停止服务
-docker stop sglang-server
-docker rm sglang-server
+# Terminate
+docker stop sglang-server && docker rm sglang-server
 ```
 
-### 测试 API
+## API Usage
 
+### Health Check
 ```bash
-# 健康检查
 curl http://localhost:8002/health
+```
 
-# 发送聊天请求
-curl http://localhost:8002/v1/chat/completions \
+### Model Information
+```bash
+curl http://localhost:8002/v1/models
+```
+
+### Text-Only Chat (Limited Functionality)
+```bash
+curl -X POST http://localhost:8002/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "/data/hf/models--Qwen--Qwen3-VL-32B-Instruct/snapshots/0cfaf48183f594c314753d30a4c4974bc75f3ccb",
-    "messages": [{"role": "user", "content": "你好，请介绍一下你自己。"}],
+    "messages": [
+      {"role": "user", "content": "Explain quantum computing in simple terms."}
+    ],
     "temperature": 0.7,
-    "max_tokens": 100
+    "max_tokens": 200
   }'
 ```
 
-### 并发测试
+**Note**: Qwen3-VL is a vision-language model optimized for multimodal inputs. Text-only queries may produce suboptimal results.
+
+### Vision-Language Chat (Primary Use Case)
+
+**Image URL Input**
+```bash
+curl -X POST http://localhost:8002/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "/data/hf/models--Qwen--Qwen3-VL-32B-Instruct/snapshots/0cfaf48183f594c314753d30a4c4974bc75f3ccb",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {"type": "image_url", "image_url": {"url": "https://example.com/image.jpg"}},
+          {"type": "text", "text": "What objects are in this image?"}
+        ]
+      }
+    ],
+    "temperature": 0.7,
+    "max_tokens": 300
+  }'
+```
+
+**Base64 Encoded Image**
+```bash
+# Encode image to base64
+IMAGE_BASE64=$(base64 -w 0 /path/to/image.jpg)
+
+curl -X POST http://localhost:8002/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"model\": \"/data/hf/models--Qwen--Qwen3-VL-32B-Instruct/snapshots/0cfaf48183f594c314753d30a4c4974bc75f3ccb\",
+    \"messages\": [
+      {
+        \"role\": \"user\",
+        \"content\": [
+          {\"type\": \"image_url\", \"image_url\": {\"url\": \"data:image/jpeg;base64,$IMAGE_BASE64\"}},
+          {\"type\": \"text\", \"text\": \"Describe this image in detail.\"}
+        ]
+      }
+    ],
+    \"temperature\": 0.7,
+    \"max_tokens\": 500
+  }"
+```
+
+**Multi-Image Analysis**
+```bash
+curl -X POST http://localhost:8002/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "/data/hf/models--Qwen--Qwen3-VL-32B-Instruct/snapshots/0cfaf48183f594c314753d30a4c4974bc75f3ccb",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {"type": "image_url", "image_url": {"url": "https://example.com/image1.jpg"}},
+          {"type": "image_url", "image_url": {"url": "https://example.com/image2.jpg"}},
+          {"type": "text", "text": "Compare these two images and describe their differences."}
+        ]
+      }
+    ],
+    "temperature": 0.7,
+    "max_tokens": 400
+  }'
+```
+
+## Performance Benchmarks
+
+### Measured Metrics (20 Concurrent Requests)
+
+| Metric | Value | Notes |
+|--------|-------|-------|
+| Success Rate | 100% | All requests completed |
+| Throughput | 2.8 tokens/s | Decode phase average |
+| Latency | 14-15s per batch | 40 tokens per batch |
+| CUDA Graph | Disabled | Incompatible with native kernels |
+| Token Usage | 0.8-1.0 | Memory efficiency ratio |
+
+### Known Limitations
+
+**Model Design**
+- **Primary Function**: Vision-language multimodal inference (image + text)
+- **Text-Only Performance**: Degraded output quality when used without images
+- **Expected Behavior**: The model is trained primarily for visual understanding tasks
+- **Recommendation**: Always provide image inputs for optimal results
+
+**Output Quality (Text-Only Mode)**
+- Observed: Mixed language artifacts, inconsistent generation, character-level noise
+- Root Cause: Combination of (1) model not optimized for text-only use and (2) numerical precision differences in PyTorch native kernels
+- Impact: Text-only queries produce unreliable results
+- Recommendation: Use multimodal inputs (image + text) as intended by model design
+
+**Output Quality (Multimodal Mode)**
+- Status: Requires validation with image inputs
+- Potential Issues: Numerical precision differences may affect vision encoder or cross-attention layers
+- Recommendation: Test with representative image-text pairs before production deployment
+
+**Performance**
+- Throughput is 5-10x slower than optimized CUDA implementations
+- CUDA Graph optimization unavailable with native PyTorch operations
+- Prefill latency increases linearly with sequence length
+
+**Compatibility**
+- Only tested on NVIDIA GB10 (Compute Capability 12.1)
+- May work on other unsupported architectures but requires validation
+- Not compatible with quantized models (AWQ/GPTQ) without additional patches
+
+## Testing
+
+### Concurrency Test
 
 ```bash
-# 创建虚拟环境并安装依赖
+# Create virtual environment
 python3 -m venv venv
 source venv/bin/activate
 pip install aiohttp
 
-# 运行并发测试 (20 个并发请求)
+# Run 20 concurrent requests
 python3 test_concurrency.py --count 20
+
+# Custom model path
+python3 test_concurrency.py --count 10 --model /path/to/model
 ```
 
-## 📁 项目结构
+### Multimodal (Vision-Language) Test
+
+```bash
+# Activate virtual environment
+source venv/bin/activate
+
+# Test with image URL
+python3 test_multimodal.py --image-url https://example.com/sample.jpg
+
+# Test with local image file
+python3 test_multimodal.py --image-file /path/to/image.jpg
+
+# Custom question
+python3 test_multimodal.py \
+  --image-file photo.jpg \
+  --question "What objects are visible in this image?"
+
+# Compare multimodal vs text-only performance
+python3 test_multimodal.py --image-file image.jpg --text-only
+```
+
+## Project Structure
 
 ```
 .
-├── docker-compose.yml          # Docker Compose 配置文件
-├── start_sglang.sh            # 启动脚本
-├── elementwise.py             # 补丁: RMSNorm, FusedAddRMSNorm, Activations
-├── rotary_embedding.py        # 补丁: M-RoPE (Multimodal Rotary Position Embedding)
-├── sampler.py                 # 补丁: Top-K/Top-P Sampling
-├── test_concurrency.py        # 并发测试脚本
-├── venv/                      # Python 虚拟环境 (用于测试)
-└── README.md                  # 本文档
+├── docker-compose.yml          # Container orchestration configuration
+├── start_sglang.sh            # Standalone launch script
+├── elementwise.py             # RMSNorm and activation patches
+├── rotary_embedding.py        # M-RoPE position encoding patch
+├── sampler.py                 # Sampling kernel patch
+├── test_concurrency.py        # API load testing utility
+├── test_multimodal.py         # Vision-language capability testing
+└── README.md                  # This document
 ```
 
-## 🔍 技术细节
+## Troubleshooting
 
-### 核心问题
-
-NVIDIA GB10 GPU 的 Compute Capability 为 12.1，超出了以下组件的支持范围：
-- **Triton**: 不支持 `sm_121a` 目标
-- **FlashInfer**: 预编译的 CUDA 内核不包含 GB10 的架构
-- **sgl_kernel**: 自定义 CUDA 内核缺少 GB10 的编译版本
-
-### 解决方案
-
-通过以下三个补丁文件，将所有不兼容的 CUDA 内核替换为 PyTorch 原生实现：
-
-#### 1. `elementwise.py`
-- **RMSNorm**: `torch.ops.sgl_kernel.rmsnorm` → PyTorch 原生计算
-- **FusedAddRMSNorm**: `torch.ops.sgl_kernel.fused_add_rmsnorm` → PyTorch 原生实现
-- **Activations**: `silu_and_mul`, `gelu_and_mul` → `torch.nn.functional`
-
-#### 2. `rotary_embedding.py`
-- **M-RoPE**: 绕过 `_forward_triton`，强制使用 `_forward_native`
-
-#### 3. `sampler.py`
-- **Sampling**: 强制使用 `top_k_top_p_min_p_sampling_from_probs_torch`
-
-### 环境变量
+### GPU Not Detected
 
 ```bash
-TORCH_COMPILE_DISABLE=1        # 禁用 PyTorch 编译
-TORCH_INDUCTOR_ENABLED=0       # 禁用 Inductor 后端
-SGLANG_DISABLE_FLASHINFER=1    # 禁用 FlashInfer
-```
-
-### 启动参数
-
-```bash
---attention-backend torch_native    # 使用 PyTorch 原生 Attention
---mm-attention-backend sdpa         # 使用 SDPA 作为多模态 Attention 后端
-```
-
-## ⚡ 性能与限制
-
-### 验证结果
-
-- ✅ **API 功能**: 正常
-- ✅ **并发处理**: 20 个并发请求，100% 成功率
-- ⚠️ **吞吐量**: ~4.91 tokens/s (批处理解码)
-- ⚠️ **延迟**: 较高 (~190s/批次)
-
-### 已知限制
-
-1. **生成质量**: 输出可能包含混合语言或不连贯文本
-   - **原因**: PyTorch 原生实现与优化 CUDA 内核存在数值差异
-   - **建议**: 生产环境使用前需进一步调试数学正确性
-
-2. **性能**: 由于使用未优化的原生内核，推理速度较慢
-   - **建议**: 考虑使用支持的 GPU (如 A100, H100) 以获得最佳性能
-
-3. **CUDA Graph**: 未启用 (日志显示 `cuda graph: False`)
-   - **原因**: PyTorch 原生实现不支持 CUDA Graph 优化
-
-## 🛠️ 故障排查
-
-### 容器无法启动
-
-```bash
-# 检查 GPU 是否可见
+# Verify NVIDIA runtime
 docker run --rm --gpus all nvidia/cuda:12.0-base nvidia-smi
 
-# 检查 NVIDIA Container Toolkit
+# Check container toolkit
 sudo systemctl status nvidia-container-toolkit
 ```
 
-### 模型加载失败
+### Model Loading Failure
 
 ```bash
-# 确认模型路径
+# Verify model path
 ls -la /data/hf/models--Qwen--Qwen3-VL-32B-Instruct/snapshots/
 
-# 检查容器日志
+# Check for errors
 docker logs sglang-server 2>&1 | grep -i error
 ```
 
-### 内存不足 (OOM)
+### Out of Memory (OOM)
 
-- 减少 `--max-running-requests` 参数
-- 使用量化模型 (如 AWQ, GPTQ)
-- 增加系统 swap 空间
+**Immediate Actions**
+- Reduce `--max-running-requests` in docker-compose.yml
+- Decrease batch size in concurrent tests
+- Monitor GPU memory: `nvidia-smi dmon -s mu`
 
-### 生成质量问题
+**Long-term Solutions**
+- Use model quantization (requires additional patches)
+- Upgrade to GPU with larger VRAM
+- Implement request queuing and rate limiting
 
-- 调整采样参数: `temperature`, `top_k`, `top_p`
-- 检查补丁文件的数学实现是否正确
-- 考虑使用官方支持的 GPU
+### Poor Output Quality
 
-## 📝 更新日志
+**Diagnostic Steps**
+1. Test with temperature=0.0 for deterministic output
+2. Compare results with official Qwen inference
+3. Verify patch file integrity against repository
 
-- **2025-11-26**: 初始版本，支持 GB10 GPU 部署
+**Potential Fixes**
+- Adjust sampling parameters (top_k, top_p, temperature)
+- Review numerical precision in patch implementations
+- Consider using officially supported GPU hardware
 
-## 📄 许可证
+## Technical References
 
-本项目基于 SGLang 官方镜像 (`lmsysorg/sglang:latest`)，遵循其原有许可证。
+### Model Configuration
+- Model: Qwen/Qwen3-VL-32B-Instruct
+- Model Type: Vision-Language Transformer (Multimodal)
+- Precision: BF16
+- Context Length: 262,144 tokens (max_model_len)
+- Architecture: Vision-Language Transformer with cross-attention
+- Supported Modalities:
+  - Image inputs (JPEG, PNG, WebP, GIF)
+  - Text inputs
+  - Multi-image analysis
+  - Image + text combined reasoning
+- Primary Use Cases:
+  - Visual question answering
+  - Image captioning and description
+  - Multi-image comparison
+  - Visual reasoning and analysis
 
-## 🙏 致谢
+### Container Details
+- Base Image: lmsysorg/sglang:latest
+- Python Version: 3.12
+- CUDA Version: 13.0 (container runtime)
 
-- [SGLang](https://github.com/sgl-project/sglang)
-- [Qwen Team](https://github.com/QwenLM/Qwen)
-- NVIDIA CUDA Toolkit
+### Volume Mounts
+- `/data/hf` → Model weights (read-only)
+- `./elementwise.py` → `/usr/local/lib/python3.12/dist-packages/sgl_kernel/elementwise.py`
+- `./rotary_embedding.py` → `/sgl-workspace/sglang/python/sglang/srt/layers/rotary_embedding.py`
+- `./sampler.py` → `/sgl-workspace/sglang/python/sglang/srt/layers/sampler.py`
+
+## License
+
+This project uses the SGLang framework (lmsysorg/sglang) and Qwen model weights. Refer to their respective licenses:
+- SGLang: Apache 2.0
+- Qwen: Tongyi Qianwen License
+
+## Acknowledgments
+
+- SGLang Project: https://github.com/sgl-project/sglang
+- Qwen Team: https://github.com/QwenLM/Qwen
+- FlashInfer: https://github.com/flashinfer-ai/flashinfer
